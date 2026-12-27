@@ -140,11 +140,17 @@ fn lib_suffix(target_os: &TargetOs, shared: bool) -> &'static str {
 }
 
 fn extract_lib_names(dir_pattern: &Path, target_os: &TargetOs, shared: bool) -> Vec<PathBuf> {
-    let pattern = dir_pattern.join(format!(
-        "{}*{}",
-        lib_prefix(target_os, shared),
-        lib_suffix(target_os, shared)
-    ));
+    // ggml's CMakeLists.txt sets `CMAKE_STATIC_LIBRARY_PREFIX` to "" on `WIN32`, so a
+    // MinGW build installs `ggml.a`, `ggml-base.a` and `ggml-cpu.a` next to
+    // `libllama.a`. Match static archives with or without the `lib` prefix there.
+    let windows_gnu_static =
+        matches!(target_os, TargetOs::Windows(WindowsVariant::Other)) && !shared;
+    let prefix = if windows_gnu_static {
+        ""
+    } else {
+        lib_prefix(target_os, shared)
+    };
+    let pattern = dir_pattern.join(format!("{}*{}", prefix, lib_suffix(target_os, shared)));
     debug_log!("Extract libs {}", pattern.display());
 
     let mut libs = Vec::new();
@@ -152,12 +158,36 @@ fn extract_lib_names(dir_pattern: &Path, target_os: &TargetOs, shared: bool) -> 
     // Process the libraries based on the pattern
     for entry in glob(pattern.to_str().unwrap()).unwrap() {
         match entry {
-            Ok(path) => libs.push(path),
+            Ok(path) => {
+                // `*.dll.a` files are DLL import libraries, not static archives.
+                let is_import_lib = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".dll.a"));
+                if windows_gnu_static && is_import_lib {
+                    continue;
+                }
+                libs.push(path)
+            }
             Err(e) => println!("cargo:warning=error={}", e),
         }
     }
 
     libs
+}
+
+/// The value of a `cargo:rustc-link-lib` directive that links the library at `path`.
+///
+/// For a `static` library, rustc looks for `lib<name>.a` on GNU targets, so an archive
+/// without the `lib` prefix (ggml's archives on MinGW) is passed by its file name with
+/// the `verbatim` modifier.
+fn link_lib_directive(kind: &str, path: &Path) -> String {
+    let file_name = path.file_name().unwrap().to_str().unwrap();
+    if kind == "static" && file_name.ends_with(".a") && !file_name.starts_with("lib") {
+        format!("cargo:rustc-link-lib=static:+verbatim={file_name}")
+    } else {
+        format!("cargo:rustc-link-lib={kind}={}", lib_name(path))
+    }
 }
 
 /// Remove the extension and "lib" prefix (if present) from the path's file name.
@@ -1164,7 +1194,7 @@ fn main() {
             "cargo:rustc-link-search=native={}",
             lib.parent().unwrap().display()
         );
-        println!("cargo:rustc-link-lib=static={}", lib_name(lib));
+        println!("{}", link_lib_directive("static", lib));
     }
 
     // Link libraries
@@ -1228,11 +1258,7 @@ fn main() {
         println!("cargo:rustc-link-lib={llama_libs_kind}=ggml-cpu");
     }
     for lib in llama_libs {
-        let link = format!(
-            "cargo:rustc-link-lib={}={}",
-            llama_libs_kind,
-            lib_name(&lib)
-        );
+        let link = link_lib_directive(llama_libs_kind, &lib);
         debug_log!("LINK {link}",);
         println!("{link}",);
     }
@@ -1282,6 +1308,10 @@ fn main() {
                 }
             }
         }
+        TargetOs::Windows(WindowsVariant::Other) => {
+            // ggml-cpu reads the CPU name from the registry (RegOpenKeyExA and friends).
+            println!("cargo:rustc-link-lib=advapi32");
+        }
         TargetOs::Linux
         | TargetOs::Bsd(BSDVariant::NetBSD)
         | TargetOs::Bsd(BSDVariant::DragonFlyBSD) => {
@@ -1323,7 +1353,6 @@ fn main() {
         TargetOs::Emscripten => {
             // Emscripten handles all C++ stdlib linking internally via emcc.
         }
-        _ => (),
     }
 }
 
