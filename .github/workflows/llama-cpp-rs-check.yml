@@ -145,6 +145,38 @@ jobs:
         run: cargo run --bin generate-bindings
       - name: Check that bindings are the same afterwards
         run: git diff --exit-code
+  windows-gnu:
+    name: Check that it builds on windows (mingw)
+    runs-on: windows-latest
+    env:
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: recursive
+      - name: Install MinGW-w64
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+      - name: Put MinGW-w64 on PATH
+        shell: pwsh
+        run: Add-Content $env:GITHUB_PATH "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin"
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --target x86_64-pc-windows-gnu --features sampler,mtmd,llguidance -vv
+      - name: Test
+        run: cargo test --target x86_64-pc-windows-gnu --features sampler,mtmd,llguidance
   emscripten:
     name: Check that building for Emscripten works
     runs-on: ubuntu-latest
